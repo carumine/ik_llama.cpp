@@ -3261,7 +3261,11 @@ private:
                 }
             }
 
-            if (q->ne[3] == 1 && q->ne[2] > 1 && q->ne[2] == k->ne[2] && q->ne[2] == v->ne[2] && q->ne[1]*k->ne[1]*q->ne[2]/1024./1024. >= 256.) {
+            // Z6 (IK_Z6_MTMD_ATTN_SOGLIA=<millions of elements>): above the threshold the attention runs one head at a
+            // time. Unset: 256, as before. With a 1,000-token screenshot (4,000 patches, 244 M) the 16 heads run together
+            // and the compute buffer grows to about 1,220 MiB; with 0 it stays at the warmup size (559 MiB).
+            static const double z6_soglia = [] { const char * e = std::getenv("IK_Z6_MTMD_ATTN_SOGLIA"); return e ? std::atof(e) : 256.; }();
+            if (q->ne[3] == 1 && q->ne[2] > 1 && q->ne[2] == k->ne[2] && q->ne[2] == v->ne[2] && q->ne[1]*k->ne[1]*q->ne[2]/1024./1024. >= z6_soglia) {
                 cur = nullptr;
                 for (int64_t i2 = 0; i2 < q->ne[2]; ++i2) {
                     auto qi = ggml_view_2d(ctx0, q, q->ne[0], q->ne[1], q->nb[1], q->nb[2]*i2);
