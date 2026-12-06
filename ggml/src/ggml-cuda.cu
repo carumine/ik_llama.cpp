@@ -601,6 +601,34 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 
 }
 
+// Z6 (GGML_Z6_GRAFI_EPOCA=1): every memcpy and memset node of a captured CUDA graph keeps the driver object of the
+// allocation it touched at capture time, and cudaGraphLaunch dereferences it on the host. When a CUDA buffer is freed
+// and the next one lands at the same address (a compute arena regrown by less than its 2 MiB page rounding, as
+// CUDA1 732.91 -> 733.62 MiB on 14/11), every node address of the next ggml graph is unchanged,
+// is_cuda_graph_update_required() finds nothing to update and the launch walks the freed object: the segfaults in
+// libcuda.so.595.99.02 at +0x118f811/+0x118f818 (copy submission reached from cuGraphLaunch) of 14/11. Every free of
+// a CUDA device or pinned host buffer bumps this epoch, and a cached graph of an older epoch is captured and
+// instantiated again before it is launched. Same kernels in the same order: same numbers. The cost is one capture
+// per cached graph after each free (arena growth, slot release, model reload), nothing in a step without frees.
+static std::atomic<uint64_t> z6_grafi_epoca_memoria{0};
+// GGML_Z6_GRAFI_EPOCA=2 only counts the frees and names every cached instance launched after one: nothing is captured
+// again, the behaviour stays the one without the variable. It tells which piece dies when a launch fails.
+static int z6_grafi_epoca_livello() {
+    static const int v = [] { const char * e = getenv("GGML_Z6_GRAFI_EPOCA"); return e ? atoi(e) : 0; }();
+    return v;
+}
+static bool z6_grafi_epoca() {
+    return z6_grafi_epoca_livello() > 0;
+}
+static void z6_grafi_memoria_liberata(const char * dove, size_t bytes) {
+    if (!z6_grafi_epoca()) return;
+    const uint64_t n = ++z6_grafi_epoca_memoria;
+    if (n <= 20 || n % 100 == 0) {
+        GGML_CUDA_LOG_INFO("z6 grafi: epoca %llu, liberati %.2f MiB su %s, grafi CUDA catturati prima da ricatturare\n",
+                (unsigned long long) n, bytes/1048576.0, dove);
+    }
+}
+
 // cuda buffer
 
 struct ggml_backend_cuda_buffer_context {
@@ -629,6 +657,7 @@ GGML_CALL static bool ggml_backend_buffer_is_cuda(ggml_backend_buffer_t buffer) 
 
 GGML_CALL static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    z6_grafi_memoria_liberata(ctx->name.c_str(), buffer->size);
     delete ctx;
 }
 
@@ -1572,6 +1601,13 @@ static std::map<uintptr_t, z6_numa_vma> z6_read_numa_maps() {
     return result;
 }
 
+// Z6 (GGML_Z6_PIN_RIPROVA=1): a failed locked-slice mbind skips that allocation for the round instead of aborting the
+// load; the 8 rounds of the NUMA verification retry it. Unset: abort at the first failure, as before.
+static bool z6_pin_riprova() {
+    static const bool v = [] { const char * e = getenv("GGML_Z6_PIN_RIPROVA"); return e && atoi(e) > 0; }();
+    return v;
+}
+
 GGML_CALL bool ggml_backend_cuda_host_register_pending(void) {
     std::lock_guard<std::mutex> lock(z6_host_mutex);
     const auto policies = z6_read_numa_maps();
@@ -1580,6 +1616,8 @@ GGML_CALL bool ggml_backend_cuda_host_register_pending(void) {
     for (const auto & item : z6_host_ranges) if (!item.second.registered) pending.push_back(item.first);
     z6_pin_policy binding;
     for (int round = 0; round < 8; ++round) {
+        bool any_failed = false;
+        if (round > 0 && z6_pin_riprova()) usleep(2000000);
         for (void * allocation : pending) {
             auto & range = z6_host_ranges.at(allocation);
             if (range.registered) continue;
@@ -1589,6 +1627,7 @@ GGML_CALL bool ggml_backend_cuda_host_register_pending(void) {
             --policy;
             bool z6_owned = false;
             for (auto p = policy; p != policies.end() && p->first < end; ++p) z6_owned |= p->second.owner >= 0;
+            bool slice_failed = false;
             if (z6_numa_rows() && z6_owned) {
                 // Righe alternate fra i nodi: migliaia di VMA per tensore. Una sola registrazione
                 // dopo mlock e mbind di ogni VMA, invece di una per VMA.
@@ -1603,10 +1642,22 @@ GGML_CALL bool ggml_backend_cuda_host_register_pending(void) {
                     const uintptr_t b = next == policies.end() ? end : std::min(end, next->first);
                     unsigned long mask = 1UL << policy->second.owner;
                     if (b > a && syscall(SYS_mbind, (void *) a, b - a, 2, &mask, 64, 3) != 0) {
+                        const int err_mbind = errno;
                         munlock(allocation, range.size);
-                        GGML_CUDA_LOG_WARN("z6 pinned: locked-slice mbind failed\n");
-                        return false;
+                        GGML_CUDA_LOG_WARN("z6 pinned: locked-slice mbind failed (%s) at %p, %.2f MiB to node %d, pages N0=%zu N1=%zu\n",
+                                strerror(err_mbind), (void *) a, (b - a) / (1024.*1024.), policy->second.owner,
+                                policy->second.pages[0], policy->second.pages[1]);
+                        if (!z6_pin_riprova()) return false;
+                        slice_failed = true;
+                        break;
                     }
+                }
+                if (slice_failed) {
+                    // Z6 (GGML_Z6_PIN_RIPROVA=1): leave this allocation unregistered for this round; the
+                    // verification below marks the round as failed and the next round retries it, after
+                    // the other allocations have been moved and the kernel had time to free pages.
+                    any_failed = true;
+                    continue;
                 }
                 const auto err = cudaHostRegister(allocation, range.size, cudaHostRegisterPortable);
                 GGML_CUDA_LOG_INFO("z6 pin attempt: %p rows round=%d: %s\n", allocation, round + 1, cudaGetErrorString(err));
@@ -1655,10 +1706,13 @@ GGML_CALL bool ggml_backend_cuda_host_register_pending(void) {
         // One complete page-table walk per round, not one per slice.
         const auto actual = z6_read_numa_maps();
         if (actual.empty()) return false;
-        bool all_local = true;
+        bool all_local = !any_failed;
+        std::vector<std::pair<void *, size_t>> z6_bad;   // allocation, foreign pages (SIZE_MAX: a slice with none resident)
         for (void * allocation : pending) {
             auto & range = z6_host_ranges.at(allocation);
+            if (!range.registered) { all_local = false; continue; }
             bool bad = false;
+            size_t range_foreign = 0;
             for (size_t i = 0; i < range.registrations.size(); ++i) {
                 const uintptr_t begin = (uintptr_t) range.registrations[i];
                 const uintptr_t end = i + 1 < range.registrations.size() ?
@@ -1681,14 +1735,35 @@ GGML_CALL bool ggml_backend_cuda_host_register_pending(void) {
                     GGML_CUDA_LOG_INFO("z6 pin retry: %p node=%d round=%d foreign_pages=%zu resident=%zu\n",
                             (void *) begin, owner, round + 1, foreign, resident);
                     bad = true;
+                    range_foreign = !resident || range_foreign == SIZE_MAX ? SIZE_MAX : range_foreign + foreign;
                 }
             }
-            if (bad) {
-                for (void * ptr : range.registrations) CUDA_CHECK(cudaHostUnregister(ptr));
-                range.registrations.clear();
-                range.registered = false;
-                all_local = false;
+            if (bad) z6_bad.emplace_back(allocation, range_foreign);
+        }
+        // Z6 (GGML_Z6_PIN_TOLLERANZA_MIB=<N>): from the second round on, accept up to N MiB of pages on the other node in
+        // all, instead of unregistering and retrying. The numbers do not change (those pages are only read from the
+        // remote node); without it a load can fail for 111 pages after 8 rounds. Slices with no page resident are never
+        // accepted. Unset or 0: every foreign page is retried, as before.
+        static const size_t z6_tolleranza = [] {
+            const char * e = getenv("GGML_Z6_PIN_TOLLERANZA_MIB");
+            return e && atoi(e) > 0 ? (size_t) atoi(e) << 20 : (size_t) 0;
+        }();
+        if (z6_tolleranza && round > 0 && !z6_bad.empty()) {
+            size_t foreign = 0;
+            for (const auto & b : z6_bad) foreign = b.second == SIZE_MAX || foreign == SIZE_MAX ? SIZE_MAX : foreign + b.second;
+            const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+            if (foreign != SIZE_MAX && foreign * page <= z6_tolleranza) {
+                GGML_CUDA_LOG_WARN("z6 pinned: round %d accepted %zu pages (%.2f MiB) on the other node in %zu ranges "
+                        "(GGML_Z6_PIN_TOLLERANZA_MIB)\n", round + 1, foreign, foreign * page / (1024.*1024.), z6_bad.size());
+                z6_bad.clear();
             }
+        }
+        for (const auto & b : z6_bad) {
+            auto & range = z6_host_ranges.at(b.first);
+            for (void * ptr : range.registrations) CUDA_CHECK(cudaHostUnregister(ptr));
+            range.registrations.clear();
+            range.registered = false;
+            all_local = false;
         }
         if (all_local) {
             for (void * allocation : pending) {
@@ -1709,6 +1784,7 @@ GGML_CALL bool ggml_backend_cuda_host_register_pending(void) {
 }
 
 GGML_CALL static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    z6_grafi_memoria_liberata(GGML_CUDA_NAME "_Host", buffer->size);
     std::lock_guard<std::mutex> lock(z6_host_mutex);
     auto it = z6_host_ranges.find(buffer->context);
     GGML_ASSERT(it != z6_host_ranges.end());
@@ -1867,6 +1943,7 @@ static void * ggml_cuda_host_malloc(size_t size) {
 }
 
 GGML_CALL static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    z6_grafi_memoria_liberata(GGML_CUDA_NAME "_Host", buffer->size);
     CUDA_CHECK(cudaFreeHost(buffer->context));
     g_cuda_pinned_bytes -= std::min(g_cuda_pinned_bytes, buffer->size);
     g_cuda_pinned_count -= g_cuda_pinned_count > 0 ? 1 : 0;
@@ -3074,6 +3151,23 @@ static __global__ void k_simple_gemm_f32(int n, int nx, const float * x, const f
     }
 }
 
+// Z6 (GGML_Z6_MMVQ_COLONNE=<9..16>, default spento): le matrici dense quantizzate restano su MMVQ fino a N colonne, a
+// lanci da 8 (vedi mmvq.cu), invece di passare a MMQ sopra 8. Serve alla verifica delle bozze da 8 token (9 colonne):
+// stessi kernel dei passi a un token e densi in parallelo (GGML_Z6_DENSA_TP) anche lì, bit a bit come senza divisione.
+// Rispetto a MMQ i numeri di quei batch cambiano: KLD e arena. Non tocca mul_mat_id né up/gate degli esperti.
+static int ggml_cuda_z6_mmvq_colonne(int cc) {
+    static const int v = [] {
+        const char * e = getenv("GGML_Z6_MMVQ_COLONNE");
+        const int n = e ? atoi(e) : 0;
+        if (n != 0 && (n < 9 || n > 16)) {
+            fprintf(stderr, "z6: GGML_Z6_MMVQ_COLONNE=%s fuori da 9-16, ignorata\n", e);
+            return 0;
+        }
+        return n;
+    }();
+    return std::max(v, ggml_cuda_mmvq_max_batch_size(cc));
+}
+
 static int ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const ggml_cgraph * cgraph, int node_n) {
 
@@ -3125,7 +3219,7 @@ static int ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor 
     bool          use_mul_mat_vec_q =  ggml_is_quantized(src0->type)
         && ggml_cuda_mmvq_type_supported(src0->type)
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
-        && src1->ne[1] <= ggml_cuda_mmvq_max_batch_size(cc);
+        && src1->ne[1] <= ggml_cuda_z6_mmvq_colonne(cc);
     bool              use_mul_mat_q =  ggml_is_quantized(src0->type) && !bad_padding_clear
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
 
@@ -3195,6 +3289,243 @@ static int ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor 
         ggml_cuda_op_mul_mat(ctx, src0, src1, dst, ggml_cuda_op_mul_mat_cublas, nullptr);
     }
     return node_n;
+}
+
+// Z6 (GGML_Z6_DENSA_TP=1): dense matrices split by rows over the two GPUs, see ggml_backend_cuda_z6_tp_register.
+// Everything stays inside the owner's op: no new scheduler piece and no host wait, so it is captured in the layer's
+// CUDA graph. The remote half joins through events; input and output travel through pinned RAM (the 3060s have no P2P,
+// and cudaMemcpyPeerAsync is refused inside a capture). Measured exchange: 54-56 us (z6/logs/sovrapposto-20261111).
+//
+// Up to 8 columns (MMVQ) each output row comes from the same kernel on the same input as the unsplit matrix, so the
+// result is bit-identical. From 9 to 16 columns the work goes to MMQ, whose stream-k partition cuts the sum of a tile
+// where the number of row tiles puts the cut: half the rows give other cuts and the last bits change. Those batches
+// stay on the unsplit path unless GGML_Z6_DENSA_TP_MMQ=1 (then KLD, not identity, is the gate).
+//
+// Consecutive mul_mat nodes on the same input (qkv and gate, or q, k and v) travel in one exchange: the exchange
+// costs as much as half of one of these matrices, so one per matrix would give back all the time the split saves.
+struct z6_tp_entry {
+    const ggml_tensor * w = nullptr;
+    int owner = -1, remote = -1;
+    int64_t r0 = 0, n = 0, k = 0;
+    ggml_tensor * w_r = nullptr, * x_r = nullptr, * y_r = nullptr, * y_l = nullptr;
+    float * hx = nullptr, * hy = nullptr;
+    float * hy_dev = nullptr;   // GGML_Z6_TP_MAPPATA: hy as the remote GPU sees it, nullptr when not mapped
+    cudaEvent_t ex = nullptr, ey = nullptr;
+    ggml_backend_cuda_context * rctx = nullptr;
+};
+static std::unordered_map<const void *, z6_tp_entry> & z6_tp_registry() {
+    static std::unordered_map<const void *, z6_tp_entry> m;
+    return m;
+}
+// one private context per remote device: its own stream and pool, never used by the scheduler. Its key in the
+// registry of contexts is private too, so it is never taken for the context of a model
+static ggml_backend_cuda_context * z6_tp_context(int device) {
+    static ggml_backend_cuda_context * c[GGML_CUDA_MAX_DEVICES] = {};
+    if (!c[device]) c[device] = new ggml_backend_cuda_context(device, c);
+    return c[device];
+}
+static bool z6_tp_mmq() {
+    static const bool v = [] { const char * e = getenv("GGML_Z6_DENSA_TP_MMQ"); return e && atoi(e) > 0; }();
+    return v;
+}
+// Z6 (GGML_Z6_TP_INGRESSO_S0=1): the owner copies the input of the group to pinned RAM on its own stream, before the
+// event the remote GPU waits for, instead of the remote stream reading the memory of the other device. Same bytes.
+static bool z6_tp_ingresso_s0() {
+    static const bool v = [] { const char * e = getenv("GGML_Z6_TP_INGRESSO_S0"); return e && atoi(e) > 0; }();
+    return v;
+}
+// Z6 (GGML_Z6_TP_MAPPATA=1): the pinned RAM of the remote rows is also mapped on the remote GPU and the MMVQ kernel
+// writes its rows straight there (one float per row), so the copy device -> RAM of the result leaves the exchange.
+// Up to 8 columns only (MMVQ); above, the result still goes through device memory. Same kernel, same values.
+static bool z6_tp_mappata() {
+    static const bool v = [] { const char * e = getenv("GGML_Z6_TP_MAPPATA"); return e && atoi(e) > 0; }();
+    return v;
+}
+static ggml_tensor z6_tp_cols(const ggml_tensor * t, int64_t ncols) {
+    ggml_tensor v = *t;
+    v.ne[1] = ncols;
+    v.nb[2] = v.nb[1]*ncols;
+    v.nb[3] = v.nb[2];
+    return v;
+}
+// x: the input already on the remote GPU (the buffer of the first matrix of the group)
+static void z6_tp_remote(z6_tp_entry & e, const ggml_tensor * x, int64_t nt, bool mappata = false) {
+    ggml_tensor xr = z6_tp_cols(x, nt), yr = z6_tp_cols(e.y_r, nt);
+    if (mappata) yr.data = e.hy_dev;   // same layout as y_r: (n - r0) rows per column
+    xr.op = GGML_OP_NONE; yr.op = GGML_OP_MUL_MAT;
+    yr.src[0] = e.w_r; yr.src[1] = &xr;
+    ggml_cuda_mul_mat(*e.rctx, e.w_r, &xr, &yr, nullptr, 0);
+}
+static bool z6_tp_on_device(const ggml_tensor * t, int device) {
+    return t->buffer && ggml_backend_buffer_is_cuda(t->buffer) &&
+        ((ggml_backend_cuda_buffer_context *) t->buffer->context)->device == device;
+}
+// the entry of node, when node is a mul_mat of a split matrix by src1 that this op can take
+static z6_tp_entry * z6_tp_find(ggml_backend_cuda_context & ctx, const ggml_tensor * node, const ggml_tensor * src1, int64_t nt_max) {
+    if (node->op != GGML_OP_MUL_MAT || node->src[1] != src1) return nullptr;
+    const ggml_tensor * src0 = node->src[0];
+    auto & reg = z6_tp_registry();
+    auto it = reg.find(src0->data);
+    if (it == reg.end()) return nullptr;
+    auto & e = it->second;
+    const int64_t nt = src1->ne[1];
+    if (e.owner != ctx.device || src0->type != e.w->type || src0->ne[0] != e.k || src0->ne[1] != e.n ||
+            src0->ne[2]*src0->ne[3] != 1 || !ggml_is_contiguous(src0) ||
+            nt < 1 || nt > nt_max || src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) || src1->ne[0] != e.k ||
+            src1->ne[2]*src1->ne[3] != 1 || !z6_tp_on_device(src1, ctx.device) ||
+            node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node) || node->ne[0] != e.n || node->ne[1] != nt ||
+            node->ne[2]*node->ne[3] != 1 || !z6_tp_on_device(node, ctx.device)) {
+        return nullptr;
+    }
+    return &e;
+}
+static bool z6_tp_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cgraph * cgraph, int & node_n) {
+    if (z6_tp_registry().empty()) return false;
+    const ggml_tensor * src1 = dst->src[1];
+    const int64_t nt_max = z6_tp_mmq() ? 16 : std::min(16, ggml_cuda_z6_mmvq_colonne(ggml_cuda_info().devices[ctx.device].cc));
+    z6_tp_entry * first = z6_tp_find(ctx, dst, src1, nt_max);
+    if (!first) return false;
+    const int64_t nt = src1->ne[1];
+    // the group: this node and the split matrices that follow it on the same input. The nodes in between do no work
+    // (the same ones ggml_cuda_mul_mat_q steps over when it shares the quantized input)
+    constexpr int max_group = 4;
+    z6_tp_entry * ge[max_group] = { first };
+    ggml_tensor * gd[max_group] = { dst };
+    int ng = 1, last = node_n;
+    for (int j = node_n + 1; cgraph && j < cgraph->n_nodes && ng < max_group; ++j) {
+        ggml_tensor * t = cgraph->nodes[j];
+        if (ggml_is_empty(t) || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE || t->op == GGML_OP_VIEW ||
+                t->op == GGML_OP_PERMUTE || t->op == GGML_OP_NONE) {
+            continue;
+        }
+        z6_tp_entry * e = z6_tp_find(ctx, t, src1, nt_max);
+        if (!e || e->remote != first->remote) break;
+        ge[ng] = e; gd[ng] = t; ++ng; last = j;
+    }
+    cudaStream_t s0 = ctx.stream();
+    cudaStream_t s1 = first->rctx->stream();
+    const size_t x_bytes = first->k*nt*sizeof(float);
+    // remote halves: wait for the input, bring it over once, multiply, send the rows back to pinned RAM
+    const bool ingresso_s0 = z6_tp_ingresso_s0();
+    if (ingresso_s0) CUDA_CHECK(cudaMemcpyAsync(first->hx, src1->data, x_bytes, cudaMemcpyDeviceToHost, s0));
+    CUDA_CHECK(cudaEventRecord(first->ex, s0));
+    ggml_cuda_set_device(first->remote);
+    CUDA_CHECK(cudaStreamWaitEvent(s1, first->ex, 0));
+    if (!ingresso_s0) CUDA_CHECK(cudaMemcpyAsync(first->hx, src1->data, x_bytes, cudaMemcpyDeviceToHost, s1));
+    CUDA_CHECK(cudaMemcpyAsync(first->x_r->data, first->hx, x_bytes, cudaMemcpyHostToDevice, s1));
+    for (int g = 0; g < ng; ++g) {
+        auto & e = *ge[g];
+        const bool mappata = e.hy_dev && nt <= 8;
+        z6_tp_remote(e, first->x_r, nt, mappata);
+        if (!mappata) CUDA_CHECK(cudaMemcpyAsync(e.hy, e.y_r->data, (e.n - e.r0)*nt*sizeof(float), cudaMemcpyDeviceToHost, s1));
+    }
+    CUDA_CHECK(cudaEventRecord(first->ey, s1));
+    ggml_cuda_set_device(ctx.device);
+    // local halves, meanwhile, on the first r0 rows of the same matrices
+    for (int g = 0; g < ng; ++g) {
+        auto & e = *ge[g];
+        const ggml_tensor * src0 = gd[g]->src[0];
+        ggml_tensor wl = *src0;
+        wl.ne[1] = e.r0;
+        wl.nb[2] = wl.nb[1]*e.r0;
+        wl.nb[3] = wl.nb[2];
+        if (nt == 1) {
+            ggml_tensor dl = *gd[g];
+            dl.ne[0] = e.r0;
+            dl.nb[1] = dl.nb[2] = dl.nb[3] = e.r0*sizeof(float);
+            dl.src[0] = &wl;
+            ggml_cuda_mul_mat(ctx, &wl, src1, &dl, nullptr, 0);
+        } else {
+            ggml_tensor yl = z6_tp_cols(e.y_l, nt);
+            yl.op = GGML_OP_MUL_MAT; yl.src[0] = &wl; yl.src[1] = const_cast<ggml_tensor *>(src1);
+            ggml_cuda_mul_mat(ctx, &wl, src1, &yl, nullptr, 0);
+            CUDA_CHECK(cudaMemcpy2DAsync(gd[g]->data, e.n*sizeof(float), yl.data, e.r0*sizeof(float),
+                    e.r0*sizeof(float), nt, cudaMemcpyDeviceToDevice, s0));
+        }
+    }
+    // join: the remote rows land after the local ones in every column
+    CUDA_CHECK(cudaStreamWaitEvent(s0, first->ey, 0));
+    for (int g = 0; g < ng; ++g) {
+        auto & e = *ge[g];
+        const int64_t nr = e.n - e.r0;
+        CUDA_CHECK(cudaMemcpy2DAsync((char *) gd[g]->data + e.r0*sizeof(float), e.n*sizeof(float), e.hy, nr*sizeof(float),
+                nr*sizeof(float), nt, cudaMemcpyHostToDevice, s0));
+    }
+    node_n = last;
+    return true;
+}
+
+GGML_CALL bool ggml_backend_cuda_z6_tp_register(const ggml_tensor * w, int64_t rows_local,
+        ggml_tensor * w_remote, ggml_tensor * x_remote, ggml_tensor * y_remote, ggml_tensor * y_local) {
+    if (!w || !w->buffer || !w_remote || !w_remote->buffer || !x_remote || !y_remote || !y_local) return false;
+    // only types with an MMVQ kernel: the others would fall to cuBLAS, where a row does depend on the other rows
+    if (!ggml_is_quantized(w->type) || !ggml_cuda_mmvq_type_supported(w->type) || z6_tp_registry().count(w->data)) return false;
+    z6_tp_entry e;
+    e.w = w;
+    e.owner  = ((ggml_backend_cuda_buffer_context *) w->buffer->context)->device;
+    e.remote = ((ggml_backend_cuda_buffer_context *) w_remote->buffer->context)->device;
+    if (e.owner == e.remote) return false;
+    e.r0 = rows_local; e.n = w->ne[1]; e.k = w->ne[0];
+    e.w_r = w_remote; e.x_r = x_remote; e.y_r = y_remote; e.y_l = y_local;
+    if (w_remote->ne[1] != e.n - e.r0 || x_remote->ne[0] != e.k || x_remote->ne[1] < 16 ||
+            y_remote->ne[0] != e.n - e.r0 || y_remote->ne[1] < 16 || y_local->ne[0] != e.r0 || y_local->ne[1] < 16) return false;
+    e.rctx = z6_tp_context(e.remote);
+    ggml_cuda_set_device(e.owner);
+    CUDA_CHECK(cudaEventCreateWithFlags(&e.ex, cudaEventDisableTiming));
+    ggml_cuda_set_device(e.remote);
+    CUDA_CHECK(cudaEventCreateWithFlags(&e.ey, cudaEventDisableTiming));
+    CUDA_CHECK(cudaHostAlloc((void **) &e.hx, e.k*16*sizeof(float), cudaHostAllocPortable));
+    CUDA_CHECK(cudaHostAlloc((void **) &e.hy, (e.n - e.r0)*16*sizeof(float),
+            z6_tp_mappata() ? cudaHostAllocPortable | cudaHostAllocMapped : cudaHostAllocPortable));
+    if (z6_tp_mappata()) {
+        // the current device is the remote one: its view of the pinned rows. Without it the exchange stays as it was
+        void * dev_ptr = nullptr;
+        if (cudaHostGetDevicePointer(&dev_ptr, e.hy, 0) == cudaSuccess && dev_ptr) {
+            e.hy_dev = (float *) dev_ptr;
+        } else {
+            (void) cudaGetLastError();
+            static bool detto = false;
+            if (!detto) { detto = true; fprintf(stderr, "z6 densa tp: RAM mappata non disponibile sulla GPU %d, GGML_Z6_TP_MAPPATA ignorata\n", e.remote); }
+        }
+    }
+    // warm the private pool (MMQ above 8 columns, MMVQ below) so no allocation happens inside a capture
+    for (int64_t nt : {16, 9, 8, 1}) z6_tp_remote(e, e.x_r, nt);
+    if (e.hy_dev) for (int64_t nt : {8, 1}) z6_tp_remote(e, e.x_r, nt, true);
+    CUDA_CHECK(cudaStreamSynchronize(e.rctx->stream()));
+    z6_tp_registry()[w->data] = e;
+    return true;
+}
+
+static void z6_tp_release(z6_tp_entry & e) {
+    ggml_cuda_set_device(e.remote);
+    cudaStreamSynchronize(e.rctx->stream());
+    // the exchange nodes of the captured graphs copy through this pinned memory
+    z6_grafi_memoria_liberata("RAM pinned della TP", 0);
+    if (e.hx) cudaFreeHost(e.hx);
+    if (e.hy) cudaFreeHost(e.hy);
+    if (e.ey) cudaEventDestroy(e.ey);
+    ggml_cuda_set_device(e.owner);
+    if (e.ex) cudaEventDestroy(e.ex);
+}
+
+GGML_CALL void ggml_backend_cuda_z6_tp_clear(void) {
+    auto & reg = z6_tp_registry();
+    for (auto & kv : reg) z6_tp_release(kv.second);
+    reg.clear();
+}
+
+// the types ggml_backend_cuda_z6_tp_register accepts, so the caller does not allocate a copy it cannot register
+GGML_CALL bool ggml_backend_cuda_z6_tp_type_ok(enum ggml_type type) {
+    return ggml_is_quantized(type) && ggml_cuda_mmvq_type_supported(type);
+}
+
+// one matrix only: the entries of another model stay
+GGML_CALL void ggml_backend_cuda_z6_tp_unregister(const ggml_tensor * w) {
+    auto & reg = z6_tp_registry();
+    auto it = w ? reg.find(w->data) : reg.end();
+    if (it == reg.end() || it->second.w != w) return;
+    z6_tp_release(it->second);
+    reg.erase(it);
 }
 
 struct mmid_row_mapping {
@@ -4593,7 +4924,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             if (dst->src[0]->ne[3] != dst->src[1]->ne[3]) {
                 GGML_CUDA_LOG_ERROR("%s: cannot compute %s: src0->ne[3] = %" PRId64 ", src1->ne[3] = %" PRId64 " - fallback to CPU\n", __func__, dst->name, dst->src[0]->ne[3], dst->src[1]->ne[3]);
                 return -1;
-            } else {
+            } else if (!z6_tp_try(ctx, dst, cgraph, i)) {
                 i = ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst, cgraph, i);
             }
             break;
@@ -5042,6 +5373,28 @@ GGML_CALL static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     GGML_UNUSED(backend);
 }
 
+// Z6 (GGML_Z6_TEMPI=1): host time spent in the pieces of a CUDA graph launch, summed since start. The "avvio GPU" of
+// the MTP pipeline pair is the whole eval of a GPU split; these say whether it is the walk over the nodes, the copy of
+// the CPY destination pointers from pageable memory, cudaGraphLaunch itself (which can block when the GPU queue is
+// full) or a direct evaluation/capture. Read by the scheduler before and after a pair (ggml_backend_cuda_z6_tempi_avvio).
+// Only timer reads and relaxed atomic adds: nothing changes on the device.
+enum {
+    Z6_AV_PROPRIETA, Z6_AV_COMPAT, Z6_AV_CPY, Z6_AV_LANCIO, Z6_AV_DIRETTA, Z6_AV_ISTANZA,
+    Z6_AV_N_LANCI, Z6_AV_N_CPY, Z6_AV_N_DIRETTI, Z6_AV_N_CATTURE, Z6_AV_N
+};
+static std::atomic<int64_t> z6_avvio[Z6_AV_N] = {};
+static bool z6_avvio_attivi() {
+    static const bool v = [] { const char * e = getenv("GGML_Z6_TEMPI"); return e && atoi(e) > 0; }();
+    return v;
+}
+static inline void z6_avvio_somma(int k, int64_t v) { z6_avvio[k].fetch_add(v, std::memory_order_relaxed); }
+
+GGML_CALL int ggml_backend_cuda_z6_tempi_avvio(int64_t * out, int n) {
+    const int m = n < Z6_AV_N ? n : (int) Z6_AV_N;
+    for (int k = 0; k < m; ++k) out[k] = z6_avvio[k].load(std::memory_order_relaxed);
+    return m;
+}
+
 #ifdef USE_CUDA_GRAPH
 
 static inline const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
@@ -5114,7 +5467,23 @@ static bool check_node_graph_compatibility_and_refresh_copy_ops(ggml_cuda_graph 
             auto src0_1 = node->src[0];
             auto src0_2 = node->src[1];
             auto src1   = node->src[2];
-            if (src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || src1->type != GGML_TYPE_F32 ||
+            // Z6 (GGML_Z6_GRAFI_CALDI_BATCH=1): with 2..8 tokens the fused up/gate (and the down product fused after it)
+            // runs the same per-token kernels as with one token, with the expert ids read on the device (the "Fast TG
+            // path" of ggml_cuda_moe_up_gate_unary): every launch is fixed by the shapes, so the split can be captured.
+            // Without this, each multi-token step (draft verification, MTP) launches these kernels one by one.
+            static const bool z6_grafi_batch = [] { const char * e = getenv("GGML_Z6_GRAFI_CALDI_BATCH"); return e && atoi(e) > 0; }();
+            auto z6_stessa_gpu = [&] {
+                for (const ggml_tensor * t : {(const ggml_tensor *)src0_1, (const ggml_tensor *)src0_2, (const ggml_tensor *)src1, (const ggml_tensor *)node}) {
+                    if (!t) continue;
+                    if (!t->buffer || !ggml_backend_buffer_is_cuda(t->buffer)) return false;
+                    if (((ggml_backend_cuda_buffer_context *)t->buffer->context)->device !=
+                        ((ggml_backend_cuda_buffer_context *)node->buffer->context)->device) return false;
+                }
+                return true;
+            };
+            const bool z6_pochi_token = z6_grafi_batch && src1->ne[1] == 1 && src1->ne[2] >= 2 && src1->ne[2] <= 8 &&
+                src1->ne[3] == 1 && z6_stessa_gpu();
+            if (((src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) && !z6_pochi_token) || src1->type != GGML_TYPE_F32 ||
                 !ggml_is_quantized(src0_1->type) || (src0_2 && !ggml_is_quantized(src0_2->type))) {
                 use_cuda_graph = false;
             } else {
@@ -5169,7 +5538,9 @@ static bool check_node_graph_compatibility_and_refresh_copy_ops(ggml_cuda_graph 
     if (use_cuda_graph) {
         graph->use_cpy_indirection = true;
         // copy pointers to GPU so they can be accessed via indirection within CUDA graph
+        const int64_t z6_t0 = z6_avvio_attivi() ? ggml_time_us() : 0;
         ggml_cuda_cpy_dest_ptrs_copy(graph, graph->cpy_dest_ptrs.data(), graph->cpy_dest_ptrs.size(), stream);
+        if (z6_avvio_attivi()) { z6_avvio_somma(Z6_AV_CPY, ggml_time_us() - z6_t0); z6_avvio_somma(Z6_AV_N_CPY, 1); }
     } else {
         graph->use_cpy_indirection = false;
     }
@@ -5280,6 +5651,10 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
 
 #ifdef USE_CUDA_GRAPH
     auto graph = use_cuda_graph ? ggml_cuda_get_graph(*cuda_ctx, ggml_cuda_graph_get_key(cgraph)) : nullptr;
+    // Z6 (GGML_Z6_TEMPI=1): direct evaluation or capture, instantiate/update and cudaGraphLaunch timed apart
+    const bool z6_t = z6_avvio_attivi();
+    const bool z6_diretta = !use_cuda_graph || cuda_graph_update_required;
+    const int64_t z6_t0 = z6_t ? ggml_time_us() : 0;
 #endif
 
 #if IK_PRINT_TIMING
@@ -5320,16 +5695,27 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
             graph_evaluated_or_captured = true; // ggml graph has been directly evaluated
         }
     }
+    if (z6_t && z6_diretta) {
+        z6_avvio_somma(Z6_AV_DIRETTA, ggml_time_us() - z6_t0);
+        z6_avvio_somma(use_cuda_graph ? Z6_AV_N_CATTURE : Z6_AV_N_DIRETTI, 1);
+    }
 
     if (use_cuda_graph) {
+        const int64_t z6_t1 = z6_t ? ggml_time_us() : 0;
         if (graph->instance == nullptr) { // Create executable graph from captured graph.
             CUDA_CHECK(cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0));
         }
         if (cuda_graph_update_required) { // Update graph executable
             update_cuda_graph_executable(graph);
         }
+        const int64_t z6_t2 = z6_t ? ggml_time_us() : 0;
         // Launch graph
         CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
+        if (z6_t) {
+            z6_avvio_somma(Z6_AV_ISTANZA, z6_t2 - z6_t1);
+            z6_avvio_somma(Z6_AV_LANCIO, ggml_time_us() - z6_t2);
+            z6_avvio_somma(Z6_AV_N_LANCI, 1);
+        }
 #else
         graph_evaluated_or_captured = true;
 #endif  // USE_CUDA_GRAPH
@@ -5457,14 +5843,52 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_back
         use_cuda_graph = false;
     }
 
+    // Z6 (GGML_Z6_GRAFI_EPOCA=1): a CUDA buffer was freed after this instance was captured. Its memcpy/memset nodes
+    // may hold the driver object of that allocation even when every address matches again: never launch or update
+    // it, capture and instantiate anew. Not counted as a consecutive update: the graph itself did not change.
+    bool z6_epoca_nuova = false;
+    if (use_cuda_graph && z6_grafi_epoca()) {
+        const uint64_t epoca = z6_grafi_epoca_memoria.load(std::memory_order_relaxed);
+        if (graph->z6_epoca != epoca && z6_grafi_epoca_livello() == 2) {
+            static int detti = 0;
+            if (graph->instance != nullptr && detti < 400) {
+                ++detti;
+                GGML_CUDA_LOG_INFO("z6 grafi diag: CUDA%d, istanza dell'epoca %llu usata all'epoca %llu, %d nodi, primo nodo %s (%s)\n",
+                        cuda_ctx->device, (unsigned long long) graph->z6_epoca, (unsigned long long) epoca, cgraph->n_nodes,
+                        cgraph->nodes[0]->name, ggml_op_name(cgraph->nodes[0]->op));
+            }
+            graph->z6_epoca = epoca;
+        } else if (graph->z6_epoca != epoca) {
+            if (graph->instance != nullptr) {
+                CUDA_CHECK(cudaGraphExecDestroy(graph->instance));
+                graph->instance = nullptr;
+                z6_epoca_nuova = true;
+            }
+            graph->uid = 0;   // no shortcut on the ggml graph id: properties compared and stored again
+            graph->z6_epoca = epoca;
+        }
+    }
+
     if (use_cuda_graph) {
+        // Z6 (GGML_Z6_TEMPI=1): both walks over the nodes are timed; the pointer copy inside the second one is
+        // counted apart (Z6_AV_CPY) and taken out of it
+        const bool z6_t = z6_avvio_attivi();
+        const int64_t z6_t0 = z6_t ? ggml_time_us() : 0;
+        const int64_t z6_cpy0 = z6_t ? z6_avvio[Z6_AV_CPY].load(std::memory_order_relaxed) : 0;
         cuda_graph_update_required = is_cuda_graph_update_required(graph, cgraph);
+        const int64_t z6_t1 = z6_t ? ggml_time_us() : 0;
 
         use_cuda_graph = check_node_graph_compatibility_and_refresh_copy_ops(graph, cgraph, use_cuda_graph, cuda_ctx->stream());
+        if (z6_t) {
+            z6_avvio_somma(Z6_AV_PROPRIETA, z6_t1 - z6_t0);
+            z6_avvio_somma(Z6_AV_COMPAT, ggml_time_us() - z6_t1 - (z6_avvio[Z6_AV_CPY].load(std::memory_order_relaxed) - z6_cpy0));
+        }
 
         // Disable CUDA graphs (from the next token) if the use-case is demanding too many consecutive graph updates.
         if (use_cuda_graph) {
-            if (cuda_graph_update_required) {
+            if (cuda_graph_update_required && z6_epoca_nuova) {
+                // forced by GGML_Z6_GRAFI_EPOCA: the counter stays where it was
+            } else if (cuda_graph_update_required) {
                 graph->number_consecutive_updates++;
             } else {
                 graph->number_consecutive_updates = 0;
@@ -6019,7 +6443,10 @@ GGML_CALL void * ggml_backend_cuda_z6_host_alloc(size_t bytes) {
     }
     return ptr;
 }
-GGML_CALL void ggml_backend_cuda_z6_host_free(void * ptr) { CUDA_CHECK(cudaFreeHost(ptr)); }
+GGML_CALL void ggml_backend_cuda_z6_host_free(void * ptr) {
+    z6_grafi_memoria_liberata("RAM pinned z6", 0);
+    CUDA_CHECK(cudaFreeHost(ptr));
+}
 GGML_CALL ggml_backend_event_t ggml_backend_cuda_z6_event_new(ggml_backend_t backend) {
     auto ctx = (ggml_backend_cuda_context *)backend->context;
     ggml_cuda_set_device(ctx->device);

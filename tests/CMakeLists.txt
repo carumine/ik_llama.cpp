@@ -6,9 +6,62 @@ add_executable(test-z6-software test-z6-software.cpp)
 target_link_libraries(test-z6-software PRIVATE common)
 add_executable(test-z6-logits test-z6-logits.cpp)
 target_link_libraries(test-z6-logits PRIVATE common)
+# esperti freddi di due microbatch come nodi gemelli (GGML_Z6_PP_GEMELLI): solo CPU, senza modello
+add_executable(test-z6-gemelli test-z6-gemelli.cpp)
+target_link_libraries(test-z6-gemelli PRIVATE ggml)
+# maschera del thread 0 fra i grafi CPU (GGML_Z6_AFFINITA_STABILE): solo CPU, senza modello, due CPU
+add_executable(test-z6-affinita test-z6-affinita.cpp)
+target_link_libraries(test-z6-affinita PRIVATE ggml)
+add_executable(test-z6-glm-pair test-z6-glm-pair.cpp test-z6-glm-layout.cpp)
+target_include_directories(test-z6-glm-pair PRIVATE ../src)
+target_link_libraries(test-z6-glm-pair PRIVATE common)
+# logica della cache dei pool DSA di GLM (GGML_Z6_DSA_POOL_CACHE): solo CPU, senza modello
+add_executable(test-z6-kpool test-z6-kpool.cpp)
+target_include_directories(test-z6-kpool PRIVATE ../src)
+# bias dei pool della DSA di GLM in F16 (GGML_Z6_DSA_BIAS_F16): somma e top-k identici, sulla GPU, senza modello
+if (GGML_CUDA)
+    add_executable(test-z6-dsa-bias test-z6-dsa-bias.cpp)
+    target_link_libraries(test-z6-dsa-bias PRIVATE ggml)
+endif()
+# riordino IQ3_S a 4 bit (GGML_Z6_IQ3S_LUT): kernel a 1-8 colonne, conversione Q8 e inverso, bit per bit; solo CPU.
+# Include i sorgenti dei kernel: stessi flag di architettura della libreria.
+find_package(Threads REQUIRED)
+add_executable(test-z6-iq3s-lut test-z6-iq3s-lut.cpp)
+target_include_directories(test-z6-iq3s-lut PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/include)
+target_compile_definitions(test-z6-iq3s-lut PRIVATE GGML_USE_IQK_MULMAT)
+if (GGML_NATIVE AND NOT MSVC)
+    target_compile_options(test-z6-iq3s-lut PRIVATE -march=native)
+endif()
+target_link_libraries(test-z6-iq3s-lut PRIVATE ggml Threads::Threads)
 if (GGML_CUDA)
     add_executable(test-z6-parallelo test-z6-parallelo.cpp)
     target_link_libraries(test-z6-parallelo PRIVATE common)
+    # grafo CUDA rilanciato dopo che il suo buffer è stato liberato e riallocato allo stesso indirizzo
+    # (GGML_Z6_GRAFI_EPOCA): una GPU, senza modello
+    add_executable(test-z6-grafi-epoca test-z6-grafi-epoca.cpp)
+    target_link_libraries(test-z6-grafi-epoca PRIVATE ggml)
+    add_executable(test-z6-grafi-tp test-z6-grafi-tp.cpp)
+    target_link_libraries(test-z6-grafi-tp PRIVATE ggml)
+    # lista delle celle della DSA di GLM dal top-k (GGML_Z6_DSA_IDX_DIRETTO): identità con la strada della maschera, sulla GPU
+    add_executable(test-z6-dsa-indice test-z6-dsa-indice.cpp)
+    target_link_libraries(test-z6-dsa-indice PRIVATE ggml)
+    # lista delle celle della DSA di GLM dalle posizioni, senza maschera causale (GGML_Z6_DSA_CAUSALE_COMPATTA): sulla GPU
+    add_executable(test-z6-dsa-causale test-z6-dsa-causale.cpp)
+    target_link_libraries(test-z6-dsa-causale PRIVATE ggml)
+    # timer dell'host sul lancio dei grafi CUDA (GGML_Z6_TEMPI, B3): uscita identica senza e con la variabile
+    add_executable(test-z6-tempi test-z6-tempi.cpp)
+    target_link_libraries(test-z6-tempi PRIVATE ggml)
+    # livello MoE senza caldi come gruppo con zero caldi (GGML_Z6_FREDDI_SENZA_CALDI) contro il percorso normale
+    add_executable(test-z6-senza-caldi test-z6-senza-caldi.cpp)
+    target_link_libraries(test-z6-senza-caldi PRIVATE ggml)
+    # coppia della pipeline MTP con i lanci nascosti (GGML_Z6_MTP_LANCI_NASCOSTI) contro la coppia di oggi
+    add_executable(test-z6-lanci-nascosti test-z6-lanci-nascosti.cpp)
+    target_link_libraries(test-z6-lanci-nascosti PRIVATE ggml)
+endif()
+# attenzione MLA di GLM-5.3-Flash con K == V (GGML_Z6_FA_MLA_RIUSO, GGML_Z6_FA_DECODE_SM): una GPU, senza modello
+if (GGML_CUDA AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(test-z6-fa-mla test-z6-fa-mla.cpp)
+    target_link_libraries(test-z6-fa-mla PRIVATE ggml)
 endif()
 
 function(llama_build source)
