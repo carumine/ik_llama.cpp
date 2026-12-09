@@ -1942,6 +1942,121 @@ static void z6_fa_decode_sm_detto(const int id, const int nsm_prima, const int n
     }
 }
 
+// Z6 (GGML_Z6_FA_SPARSA_SCELTE=<n>, off by default): in the sparse path a quantized K/V is converted to f16 in full,
+// then the kernel reads only the cells listed in src[5] (max(idx, 0): a negative index reads cell 0). With few query
+// rows (the verification batch of the draft) and a long cache, most of that conversion is never read. With the lever
+// only the union of the listed cells, cell 0 included, is converted, at the same addresses of the same full-size f16
+// buffer: the kernel reads the same bytes, so the result is bit-identical. Only for Q8_0 K/V with the cells laid out
+// one after the other (all heads of a cell together, as in the KV cache), at most n query rows (1 means 16) and
+// rows x listed x 2 <= cells (Fable 85, riga 1); otherwise the full conversion as before.
+// GGML_Z6_FA_SPARSA_SCELTE_VERIFICA=1 also does the full conversion and compares the listed cells bit for bit (slow,
+// for the validation only: a line per call for the first 48 calls and for every call with differences).
+static int z6_fa_sparsa_scelte() {
+    static const int n = [] {
+        const char * e = getenv("GGML_Z6_FA_SPARSA_SCELTE");
+        const int v = e ? atoi(e) : 0;
+        return v <= 0 ? 0 : v == 1 ? 16 : v;
+    }();
+    return n;
+}
+
+static bool z6_fa_sparsa_verifica() {
+    static const bool on = [] { const char * e = getenv("GGML_Z6_FA_SPARSA_SCELTE_VERIFICA"); return e && atoi(e) > 0; }();
+    return on;
+}
+
+static void z6_fa_sparsa_scelte_detto(const int righe, const int voci, const int64_t celle) {
+    static std::atomic<bool> detto{false};
+    if (!detto.load(std::memory_order_relaxed) && !detto.exchange(true)) {
+        fprintf(stderr, "z6: GGML_Z6_FA_SPARSA_SCELTE attiva: K/V q8_0 in f16 solo sulle celle elencate "
+                "(prima volta: %d righe x %d voci su %lld celle)%s\n", righe, voci, (long long) celle,
+                z6_fa_sparsa_verifica() ? ", verifica accesa" : "");
+    }
+}
+
+// One warp per list entry (rows x n_idx entries, plus one for cell 0). The first warp that claims a cell in `marks`
+// converts its K row (and V row) with the arithmetic of dequantize_block_q8_0_f16: half(q) * d as a half2 product.
+static __global__ void z6_fa_scelte_q8_0_f16(
+        const int * __restrict__ kv_idx, const int n_idx, const int s_idx, const int n_rows, const int n_cells,
+        int * __restrict__ marks,
+        const char * __restrict__ K_q, half2 * __restrict__ K_h, const int nb1_K, const int nh2_K,
+        const char * __restrict__ V_q, half2 * __restrict__ V_h, const int nb1_V, const int nh2_V) {
+    const int w     = blockIdx.x*blockDim.y + threadIdx.y;
+    const int n_tot = n_rows*n_idx + 1;
+    if (w >= n_tot) {
+        return;
+    }
+    const int c = w == n_tot - 1 ? 0 : max(kv_idx[(w / n_idx)*s_idx + w % n_idx], 0);
+    if (c >= n_cells) {
+        return;
+    }
+    int mia = 0;
+    if (threadIdx.x == 0) {
+        mia = atomicExch(marks + c, 1) == 0;
+    }
+    mia = __shfl_sync(0xffffffff, mia, 0);
+    if (!mia) {
+        return;
+    }
+    {
+        const block_q8_0 * x = (const block_q8_0 *) (K_q + (int64_t) c*nb1_K);
+        half2 * y = K_h + (int64_t) c*nh2_K;
+        for (int p = threadIdx.x; p < nh2_K; p += WARP_SIZE) {
+            const block_q8_0 & b = x[(2*p)/QK8_0];
+            const int j = (2*p) % QK8_0;
+            y[p] = __hmul2(make_half2(b.qs[j], b.qs[j + 1]), __half2half2(b.d));
+        }
+    }
+    if (V_h) {
+        const block_q8_0 * x = (const block_q8_0 *) (V_q + (int64_t) c*nb1_V);
+        half2 * y = V_h + (int64_t) c*nh2_V;
+        for (int p = threadIdx.x; p < nh2_V; p += WARP_SIZE) {
+            const block_q8_0 & b = x[(2*p)/QK8_0];
+            const int j = (2*p) % QK8_0;
+            y[p] = __hmul2(make_half2(b.qs[j], b.qs[j + 1]), __half2half2(b.d));
+        }
+    }
+}
+
+// GGML_Z6_FA_SPARSA_SCELTE_VERIFICA: compares, cell by cell over the same list, the f16 rows of the selective
+// conversion with those of the full one. cnt[0] = listed entries checked, cnt[1] = entries with a different row.
+static __global__ void z6_fa_scelte_confronta(
+        const int * __restrict__ kv_idx, const int n_idx, const int s_idx, const int n_rows, const int n_cells,
+        const unsigned short * __restrict__ a, const unsigned short * __restrict__ b, const int ne_cella,
+        unsigned long long * __restrict__ cnt) {
+    const int w     = blockIdx.x*blockDim.y + threadIdx.y;
+    const int n_tot = n_rows*n_idx + 1;
+    if (w >= n_tot) {
+        return;
+    }
+    const int c = w == n_tot - 1 ? 0 : max(kv_idx[(w / n_idx)*s_idx + w % n_idx], 0);
+    if (c >= n_cells) {
+        return;
+    }
+    int diverse = 0;
+    for (int e = threadIdx.x; e < ne_cella; e += WARP_SIZE) {
+        diverse |= a[(int64_t) c*ne_cella + e] != b[(int64_t) c*ne_cella + e];
+    }
+    diverse = __any_sync(0xffffffff, diverse);
+    if (threadIdx.x == 0) {
+        atomicAdd(cnt + 0, 1ull);
+        if (diverse) {
+            atomicAdd(cnt + 1, 1ull);
+        }
+    }
+}
+
+static __device__ unsigned int z6_fa_scelte_chiamate = 0;
+
+static __global__ void z6_fa_scelte_riferisci(unsigned long long * __restrict__ cnt, const int quale, const int righe,
+        const int celle) {
+    const unsigned int n = atomicAdd(&z6_fa_scelte_chiamate, 1u);
+    if (n < 48 || cnt[1] != 0) {
+        printf("z6 verifica scelte %c: chiamata %u, %d righe, %d celle, voci %llu, diverse %llu\n",
+               quale ? 'V' : 'K', n, righe, celle, cnt[0], cnt[1]);
+    }
+}
+
 template <int DV, int ncols1, int ncols2, bool is_mla = false, bool use_sparse = false>
 static void launch_fattn_new_mma(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_new_mma_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
@@ -2014,7 +2129,86 @@ static void launch_fattn_new_mma(
     size_t nb22 = V->nb[2];
     size_t nb23 = V->nb[3];
 
-    if (need_f16_K && K->type != GGML_TYPE_F16) {
+    // Z6 (GGML_Z6_FA_SPARSA_SCELTE): convert only the listed cells, see z6_fa_scelte_q8_0_f16. The strides below are
+    // the same as with the full conversion; only the cells that the kernel never reads stay unwritten.
+    bool z6_scelte = false;
+    if constexpr (use_sparse) {
+        const int righe_max = z6_fa_sparsa_scelte();
+        const bool v_q8 = need_f16_V && (is_mla || (V->type == GGML_TYPE_Q8_0 &&
+            V->nb[1] == (size_t) V->ne[0]*V->ne[2]*sizeof(block_q8_0)/QK8_0 &&
+            V->nb[2] == (size_t) V->ne[0]*sizeof(block_q8_0)/QK8_0 && V->ne[1] == K->ne[1]));
+        z6_scelte = righe_max > 0 && need_f16_K && K->type == GGML_TYPE_Q8_0 && v_q8 &&
+            K->nb[1] == (size_t) K->ne[0]*K->ne[2]*sizeof(block_q8_0)/QK8_0 &&
+            K->nb[2] == (size_t) K->ne[0]*sizeof(block_q8_0)/QK8_0 &&
+            (K->ne[0]*K->ne[2]) % QK8_0 == 0 && (V->ne[0]*V->ne[2]) % QK8_0 == 0 &&
+            Q->ne[1] <= righe_max && kv_idx->ne[1] >= Q->ne[1] &&
+            2*Q->ne[1]*(int64_t) kv_idx->ne[0] <= K->ne[1];
+    }
+    if (z6_scelte) {
+        const int n_rows  = Q->ne[1];
+        const int n_idx   = kv_idx->ne[0];
+        const int s_idx   = kv_idx->nb[1]/sizeof(int);
+        const int n_cells = K->ne[1];
+        z6_fa_sparsa_scelte_detto(n_rows, n_idx, n_cells);
+
+        K_f16.alloc(ggml_nelements(K));
+        const bool v_propria = !is_mla;
+        if (v_propria) {
+            V_f16.alloc(ggml_nelements(V));
+        }
+        ggml_cuda_pool_alloc<int> marks(pool, n_cells);
+        CUDA_CHECK(cudaMemsetAsync(marks.ptr, 0, n_cells*sizeof(int), main_stream));
+
+        const int nh2_K = K->ne[0]*K->ne[2]/2;
+        const int nh2_V = v_propria ? V->ne[0]*V->ne[2]/2 : 0;
+        const int n_tot = n_rows*n_idx + 1;
+        const dim3 block_dims(WARP_SIZE, 4, 1);
+        const dim3 block_nums((n_tot + 3)/4, 1, 1);
+        z6_fa_scelte_q8_0_f16<<<block_nums, block_dims, 0, main_stream>>>(
+            (const int *) kv_idx->data, n_idx, s_idx, n_rows, n_cells, marks.ptr,
+            K_data, (half2 *) K_f16.ptr, (int) K->nb[1], nh2_K,
+            v_propria ? V_data : nullptr, v_propria ? (half2 *) V_f16.ptr : nullptr,
+            v_propria ? (int) V->nb[1] : 0, nh2_V);
+        CUDA_CHECK(cudaGetLastError());
+
+        if (z6_fa_sparsa_verifica()) {
+            ggml_cuda_pool_alloc<half> rif(pool, ggml_nelements(K) > ggml_nelements(V) ? ggml_nelements(K) : ggml_nelements(V));
+            ggml_cuda_pool_alloc<unsigned long long> cnt(pool, 4);
+            const half * conv[2] = {K_f16.ptr, v_propria ? V_f16.ptr : nullptr};
+            const char * orig[2] = {K_data, V_data};
+            const ggml_tensor * t[2] = {K, V};
+            for (int i = 0; i < 2 && conv[i]; ++i) {
+                ggml_get_to_fp16_cuda(t[i]->type)(orig[i], rif.ptr, 1, ggml_nelements(t[i]), main_stream);
+                CUDA_CHECK(cudaMemsetAsync(cnt.ptr, 0, 4*sizeof(unsigned long long), main_stream));
+                z6_fa_scelte_confronta<<<block_nums, block_dims, 0, main_stream>>>(
+                    (const int *) kv_idx->data, n_idx, s_idx, n_rows, n_cells,
+                    (const unsigned short *) conv[i], (const unsigned short *) rif.ptr,
+                    (int) (t[i]->ne[0]*t[i]->ne[2]), cnt.ptr);
+                z6_fa_scelte_riferisci<<<1, 1, 0, main_stream>>>(cnt.ptr, i, n_rows, n_cells);
+                CUDA_CHECK(cudaGetLastError());
+            }
+        }
+
+        K_data = (char *) K_f16.ptr;
+        const auto bs = ggml_blck_size(K->type);
+        const auto ts = ggml_type_size(K->type);
+        nb11 = nb11*bs*sizeof(half)/ts;
+        nb12 = nb12*bs*sizeof(half)/ts;
+        nb13 = nb13*bs*sizeof(half)/ts;
+        if (is_mla) {
+            nb21 = nb11;
+            nb22 = nb12;
+            nb23 = nb13;
+            V_data = K_data;
+        } else {
+            V_data = (char *) V_f16.ptr;
+            nb21 = nb21*bs*sizeof(half)/ts;
+            nb22 = nb22*bs*sizeof(half)/ts;
+            nb23 = nb23*bs*sizeof(half)/ts;
+        }
+    }
+
+    if (!z6_scelte && need_f16_K && K->type != GGML_TYPE_F16) {
         K_f16.alloc(ggml_nelements(K));
         to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
         to_fp16(K_data, K_f16.ptr, 1, ggml_nelements(K), main_stream);
@@ -2032,7 +2226,7 @@ static void launch_fattn_new_mma(
         //nb13 = nb12*K->ne[2];
     }
 
-    if (need_f16_V && V->type != GGML_TYPE_F16) {
+    if (!z6_scelte && need_f16_V && V->type != GGML_TYPE_F16) {
         if constexpr (is_mla) {
             // DeepSeek. In this case the V cache is the same as the K cache, except that
             //           it has 512 elements per row instead of 576.

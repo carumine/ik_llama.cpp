@@ -105,6 +105,35 @@ int main(int argc, char ** argv) {
     if (tokens.size() > n_max) tokens.resize(n_max);
     const uint32_t passi = std::getenv("Z6_LOGITS_OGNI") ? std::atoi(std::getenv("Z6_LOGITS_OGNI")) : 1;
     const uint32_t shape[2] = {(uint32_t)((tokens.size() + passi - 1) / passi), n_env && !std::getenv("Z6_LOGITS_TUTTI") ? 1024u : (uint32_t)llama_n_vocab(model)};
+    // Z6_LOGITS_CODA=<k> (GGML_Z6_FA_SPARSA_SCELTE, cancello 2): prefill dei primi N-k token a blocchi di n_batch, poi
+    // gli ultimi k in un solo batch con i logit di tutte le righe (come la verifica di una bozza da k-1 token); scrive
+    // k righe di logit interi (tutto il vocabolario)
+    if (const char * coda_env = std::getenv("Z6_LOGITS_CODA")) {
+        const size_t k = std::atoi(coda_env);
+        if (k == 0 || tokens.size() <= k) return 11;
+        const size_t n_pre = tokens.size() - k, passo = params.n_batch > 0 ? params.n_batch : 2048;
+        for (size_t i0 = 0; i0 < n_pre; i0 += passo) {
+            const size_t n = std::min(passo, n_pre - i0);
+            if (llama_decode(ctx, llama_batch_get_one(tokens.data() + i0, n, i0, 0)) != 0) return 6;
+        }
+        llama_batch b = llama_batch_init(k, 0, 1);
+        for (size_t j = 0; j < k; ++j) common_batch_add(b, tokens[n_pre + j], n_pre + j, { 0 }, true);
+        if (llama_decode(ctx, b) != 0) return 6;
+        const uint32_t forma[2] = {(uint32_t) k, (uint32_t) llama_n_vocab(model)};
+        FILE * oc = std::fopen(path, "wb");
+        if (!oc || std::fwrite(forma, sizeof(forma), 1, oc) != 1) return 5;
+        for (size_t j = 0; j < k; ++j) {
+            auto logits = llama_get_logits_ith(ctx, j);
+            if (!logits || std::fwrite(logits, sizeof(float), forma[1], oc) != forma[1]) return 7;
+        }
+        std::fclose(oc);
+        llama_batch_free(b);
+        std::printf("OK logits coda %zu x %u f32 dopo %zu token di prefill\n", k, forma[1], n_pre);
+        llama_free(ctx);
+        llama_free_model(model);
+        llama_backend_free();
+        return 0;
+    }
     FILE * out = std::fopen(path, "wb");
     if (!out || std::fwrite(shape, sizeof(shape), 1, out) != 1) return 5;
     if (b_env && come_pp) {
