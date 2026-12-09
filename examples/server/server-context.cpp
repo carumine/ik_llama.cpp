@@ -746,6 +746,7 @@ void server_slot::reset() {
     prompt_batch_i0 = -1;
     prompt_batch_i1 = -1;
     n_sent_text = 0;
+    parse_gate.reset();
     drafted.clear();
     draft_proposal_dists.clear();
     spec_target_only = false;
@@ -958,6 +959,17 @@ result_timings server_slot::get_timings() const {
 
 const common_chat_msg& server_slot::update_chat_msg(bool is_partial, std::vector<common_chat_msg_diff>& diffs,
     bool filter_tool_calls) {
+    // IK_Z6_PARSER_INCREMENTALE: in streaming non e' ogni token un motivo per rianalizzare tutto il
+    // testo. Il gate guarda solo cosa e' arrivato dall'ultima analisi; quando dice di no non succede
+    // nulla: il messaggio resta quello di prima, nessun diff parte, e il testo in piu' viene preso
+    // dalla prossima analisi o da quella finale, che si fa sempre come oggi. Con la variabile spenta
+    // deve_analizzare risponde sempre vero e questo ramo non esiste.
+    const size_t n_analizzare = is_partial ? std::min(n_sent_text, generated_text.size()) : generated_text.size();
+    if (!parse_gate.deve_analizzare(is_partial, n_analizzare, generated_text)) {
+        diffs.clear();
+        return chat_msg;
+    }
+
     auto msg_prv_copy = chat_msg;
     common_chat_msg new_msg;
     try {

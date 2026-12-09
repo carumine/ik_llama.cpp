@@ -3,6 +3,7 @@
 #include "server-queue.h"
 #include "speculative.h"
 #include "json-schema-to-grammar.h"
+#include "z6-parse-gate.h"
 #include <nlohmann/json_fwd.hpp>
 
 #include <cstddef>
@@ -136,6 +137,10 @@ struct server_slot {
     common_chat_msg chat_msg;
     std::vector<std::string> generated_tool_call_ids;
     std::unordered_set<size_t> sent_tool_call_names;
+    // IK_Z6_PARSER_INCREMENTALE: stato del gate "rianalizza o no" di questo slot (z6-parse-gate.h).
+    // Spento di default: in tal caso deve_analizzare risponde sempre vero e il comportamento e'
+    // quello di oggi, riga per riga.
+    z6_parse_gate parse_gate = z6_parse_gate::da_ambiente();
 
     bool anthropic_thinking_block_started = false;
     bool anthropic_text_block_started = false;

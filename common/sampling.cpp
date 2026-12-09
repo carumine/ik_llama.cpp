@@ -524,6 +524,14 @@ static bool grammar_should_apply(struct common_sampler * gsmpl) {
 // level 1 never fires there). The grammar-free draw is the same one the normal path makes first; the sampled token
 // then gets the same single-token grammar check. A rejected token restores the logits and resamples grammar-first
 // through the normal path, like llama_sampling_sample_impl does: same tokens, same number of rng draws.
+// IK_Z6_CAMPIONA_VELOCE=3: same results as level 2, but the scan and the restore run through the pure functions of
+// common/z6-campiona.h (tests/test-z6-campiona.cpp). The top-k and the greedy argmax no longer visit the n_vocab
+// logits one by one: whole blocks whose maximum is strictly below the current k-th value are skipped with vector
+// comparisons (AVX-512 or AVX2, checked at startup like common_sampler_sample_speculative; the scalar fallback is
+// always present), so the candidate set stays identical to level 1 (every tie included, in id order). With a
+// grammar the 1 MB copy of the logits is gone: the ids that logit_bias and elb are about to change are recorded
+// with their original values before the bias, and only those are restored when the grammar rejects the token.
+// Levels 1 and 2 keep their original loops, untouched.
 // IK_Z6_CAMPIONA_CONTA=1 prints every 5000 samples how many took the fast path and why the others did not.
 static int z6_campiona_veloce_livello() {
     static const int v = [] { const char * e = getenv("IK_Z6_CAMPIONA_VELOCE"); return e ? atoi(e) : 0; }();
@@ -572,11 +580,31 @@ static bool z6_campiona_veloce(common_sampler * ctx_sampling, llama_context * ct
         if (k_eff > 1024 || k_eff >= n_vocab) { z6_campiona_conta(2); return false; }
     }
 
+    const bool z6_l3 = z6_campiona_veloce_livello() >= 3;
     float * logits = llama_get_logits_ith(ctx_main, idx);
     // with a grammar the biases below change the logits in place: keep a copy for the resample, as the normal path does
     static thread_local std::vector<float> z6_originali;
     const bool z6_copia = z6_gr && (!params.logit_bias.empty() || ctx_sampling->elb_states.size() > ctx_sampling->elb_idx);
-    if (z6_copia) z6_originali.assign(logits, logits + n_vocab);
+    if (z6_copia) {
+        if (z6_l3) {
+            // level 3: no 1 MB copy. Record id and original value of every logit the biases are about
+            // to change, BEFORE changing it. For elb all the first_tokens/other_tokens ids go in the
+            // register, a superset of the ones its conditions will actually touch: restoring a logit
+            // elb left alone writes the same value back.
+            auto & z6_traccia = ctx_sampling->z6_traccia;
+            z6_traccia.azzera();
+            for (auto it = params.logit_bias.begin(); it != params.logit_bias.end(); it++) {
+                z6_traccia.registra(logits, it->first);
+            }
+            if (ctx_sampling->elb_states.size() > ctx_sampling->elb_idx) {
+                const auto & z6_elb = ctx_sampling->elb_states[ctx_sampling->elb_idx];
+                for (const auto & z6_t : z6_elb.first_tokens) z6_traccia.registra(logits, z6_t.id);
+                for (const auto & z6_t : z6_elb.other_tokens) z6_traccia.registra(logits, z6_t.id);
+            }
+        } else {
+            z6_originali.assign(logits, logits + n_vocab);
+        }
+    }
     // the single-token check of llama_sampling_sample_impl; false = the caller must return the grammar-first resample
     auto z6_accetta = [&](llama_token id) {
         z6_campiona_conta(0);
@@ -589,7 +617,10 @@ static bool z6_campiona_veloce(common_sampler * ctx_sampling, llama_context * ct
             return true;
         }
         z6_campiona_conta(3);
-        if (z6_copia) std::copy(z6_originali.begin(), z6_originali.end(), logits);
+        if (z6_copia) {
+            if (z6_l3) ctx_sampling->z6_traccia.ripristina(logits); // only the ids registered before the bias
+            else std::copy(z6_originali.begin(), z6_originali.end(), logits);
+        }
         out = llama_sampling_sample_impl(ctx_sampling, ctx_main, ctx_cfg, idx, /* is_resampling= */ true);
         return false;
     };
@@ -626,16 +657,28 @@ static bool z6_campiona_veloce(common_sampler * ctx_sampling, llama_context * ct
         }
     }
 
+    // livello 3: le funzioni pure di common/z6-campiona.h ricevono gli id penalizzati nel loro formato
+    static thread_local std::vector<z6_camp_cand> z6_over_cand;
+    if (z6_l3) {
+        z6_over_cand.clear();
+        z6_over_cand.reserve(over.size());
+        for (const llama_token_data & d : over) z6_over_cand.push_back(z6_camp_cand{ d.id, d.logit });
+    }
+
     auto & cur = ctx_sampling->cur;
     if (temp == 0.0f) {
         llama_token best = -1; float best_v = 0.0f;
-        size_t j = 0;
-        int i = 0;
-        while (i < n_vocab) {
-            const int stop = j < over.size() ? over[j].id : n_vocab;
-            if (sb) { for (; i < stop; ++i) { const float v = logits[i] + sb[i]; if (best < 0 || v > best_v) { best = i; best_v = v; } } }
-            else    { for (; i < stop; ++i) { const float v = logits[i];         if (best < 0 || v > best_v) { best = i; best_v = v; } } }
-            if (i < n_vocab) { const float v = over[j].logit; if (best < 0 || v > best_v) { best = i; best_v = v; } ++i; ++j; }
+        if (z6_l3) {
+            best = z6_argmax_soglia(logits, sb, z6_over_cand.data(), z6_over_cand.size(), n_vocab, best_v);
+        } else {
+            size_t j = 0;
+            int i = 0;
+            while (i < n_vocab) {
+                const int stop = j < over.size() ? over[j].id : n_vocab;
+                if (sb) { for (; i < stop; ++i) { const float v = logits[i] + sb[i]; if (best < 0 || v > best_v) { best = i; best_v = v; } } }
+                else    { for (; i < stop; ++i) { const float v = logits[i];         if (best < 0 || v > best_v) { best = i; best_v = v; } } }
+                if (i < n_vocab) { const float v = over[j].logit; if (best < 0 || v > best_v) { best = i; best_v = v; } ++i; ++j; }
+            }
         }
         cur.resize(1);
         cur[0] = llama_token_data{best, best_v, 0.0f};
@@ -649,28 +692,37 @@ static bool z6_campiona_veloce(common_sampler * ctx_sampling, llama_context * ct
     std::vector<float> & heap = ctx_sampling->z6_mucchio;
     heap.clear();
     cur.clear();
-    auto visit = [&](int t, float v) {
-        if ((int)heap.size() < k_eff) {
-            heap.push_back(v); std::push_heap(heap.begin(), heap.end(), std::greater<float>());
-            cur.push_back({t, v, 0.0f});
-        } else if (v >= heap.front()) {
-            if (v > heap.front()) {
-                std::pop_heap(heap.begin(), heap.end(), std::greater<float>());
-                heap.back() = v; std::push_heap(heap.begin(), heap.end(), std::greater<float>());
+    if (z6_l3) {
+        // scansione a blocchi: i blocchi il cui massimo e' strettamente sotto il k-esimo valore corrente
+        // si saltano con confronti vettoriali; l'insieme dei candidati resta quello del livello 1
+        static thread_local std::vector<z6_camp_cand> z6_cand;
+        z6_topk_soglia(logits, sb, z6_over_cand.data(), z6_over_cand.size(), k_eff, n_vocab, heap, z6_cand);
+        cur.resize(z6_cand.size());
+        for (size_t q = 0; q < z6_cand.size(); ++q) cur[q] = llama_token_data{ z6_cand[q].id, z6_cand[q].logit, 0.0f };
+    } else {
+        auto visit = [&](int t, float v) {
+            if ((int)heap.size() < k_eff) {
+                heap.push_back(v); std::push_heap(heap.begin(), heap.end(), std::greater<float>());
+                cur.push_back({t, v, 0.0f});
+            } else if (v >= heap.front()) {
+                if (v > heap.front()) {
+                    std::pop_heap(heap.begin(), heap.end(), std::greater<float>());
+                    heap.back() = v; std::push_heap(heap.begin(), heap.end(), std::greater<float>());
+                }
+                cur.push_back({t, v, 0.0f});
             }
-            cur.push_back({t, v, 0.0f});
+        };
+        size_t j = 0;
+        int i = 0;
+        while (i < n_vocab) {
+            const int stop = j < over.size() ? over[j].id : n_vocab;
+            if (sb) { for (; i < stop; ++i) visit(i, logits[i] + sb[i]); }
+            else    { for (; i < stop; ++i) visit(i, logits[i]); }
+            if (i < n_vocab) { visit(i, over[j].logit); ++i; ++j; }
         }
-    };
-    size_t j = 0;
-    int i = 0;
-    while (i < n_vocab) {
-        const int stop = j < over.size() ? over[j].id : n_vocab;
-        if (sb) { for (; i < stop; ++i) visit(i, logits[i] + sb[i]); }
-        else    { for (; i < stop; ++i) visit(i, logits[i]); }
-        if (i < n_vocab) { visit(i, over[j].logit); ++i; ++j; }
+        const float thr = heap.front();
+        cur.erase(std::remove_if(cur.begin(), cur.end(), [thr](const llama_token_data & d) { return !(d.logit >= thr); }), cur.end());
     }
-    const float thr = heap.front();
-    cur.erase(std::remove_if(cur.begin(), cur.end(), [thr](const llama_token_data & d) { return !(d.logit >= thr); }), cur.end());
     ctx_sampling->cur_p = { cur.data(), cur.size(), false };
     llama_token_data_array & cur_p = ctx_sampling->cur_p;
     sampler_queue(ctx_main, params, ctx_sampling, cur_p, std::max(1, params.min_keep));

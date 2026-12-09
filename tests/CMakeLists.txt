@@ -4,8 +4,23 @@ add_executable(test-z6-caldi test-z6-caldi.cpp)
 target_link_libraries(test-z6-caldi PRIVATE common)
 add_executable(test-z6-software test-z6-software.cpp)
 target_link_libraries(test-z6-software PRIVATE common)
+# IK_Z6_CAMPIONA_VELOCE=3: scansione a soglia + ripristino degli id modificati (funzioni pure in
+# common/z6-campiona.h) contro il percorso normale replicato con le llama_sample_*_impl di src/.
+add_executable(test-z6-campiona test-z6-campiona.cpp)
+target_include_directories(test-z6-campiona PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test-z6-campiona PRIVATE common)
+add_test(NAME test-z6-campiona COMMAND $<TARGET_FILE:test-z6-campiona>)
 add_executable(test-z6-logits test-z6-logits.cpp)
 target_link_libraries(test-z6-logits PRIVATE common)
+# Bench del parser del chat durante lo streaming (compito 04): misura il costo di common_chat_parse +
+# compute_diffs a ogni passo di streaming su uscite sintetiche nel formato del template di produzione.
+# Solo CPU, nessun modello: il template jinja si legge da disco (argomento, default z6-parser/*.jinja).
+add_executable(test-z6-chat-parse-bench test-z6-chat-parse-bench.cpp)
+target_link_libraries(test-z6-chat-parse-bench PRIVATE common)
+# Test del gate "rianalizza o no" (IK_Z6_PARSER_INCREMENTALE, esempi/server/z6-parse-gate.h): percorsi
+# a confronto, messaggio finale e diff concatenati identici. CPU solo, nessun modello.
+add_executable(test-z6-chat-parse-incr test-z6-chat-parse-incr.cpp)
+target_link_libraries(test-z6-chat-parse-incr PRIVATE common)
 # Q4_K two rows per vector and 16-row Q8 panel (GGML_Z6_Q4K_COPPIE, GGML_Z6_Q8_PANNELLO16): kernels against the
 # reference, CPU only, no model. They include the kernel sources: same architecture flags as the library.
 find_package(Threads REQUIRED)
